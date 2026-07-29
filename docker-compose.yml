@@ -1,5 +1,18 @@
 name: virtual-library-api
 services:
+  redis:
+    image: redis/redis-stack-server:latest
+    container_name: virtual-library-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   backend:
     build:
       context: .
@@ -9,10 +22,14 @@ services:
       - .env
     environment:
       DATABASE_URL: sqlite:///./data/db.sqlite3
+      REDIS_URL: redis://redis:6379
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
       - db_data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 10s
@@ -23,3 +40,4 @@ services:
 
 volumes:
   db_data:
+  redis_data:
