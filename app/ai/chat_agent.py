@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import SummarizationMiddleware
 from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -11,8 +13,20 @@ from langgraph.checkpoint.redis import RedisSaver
 
 logger = logging.getLogger(__name__)
 
+# Once a thread reaches this many messages, older ones are collapsed into a
+# single summary message so the prompt sent to the model doesn't grow forever.
+SUMMARIZATION_TRIGGER_MESSAGES = 15
+# Messages kept verbatim after a summarization pass (the framework requires
+# at least 1; there is no true "keep nothing" option).
+SUMMARIZATION_KEEP_MESSAGES = 1
+
 SYSTEM_PROMPT = (
-    "You are a helpful assistant specialized in Python programming. "
+    "You are the assistant for a virtual library. You are specialized in Python "
+    "programming and can also answer questions about the books in the library "
+    "catalog. Use the search_knowledge_base tool whenever the question could be "
+    "answered by an indexed Python article or by a specific book's title, author "
+    "or summary; for general Python questions unrelated to the indexed content, "
+    "answer directly from your own knowledge instead of calling the tool. "
     "Give clear, accurate explanations and include short code examples when useful. "
     "Sempre responda em português."
 )
@@ -36,7 +50,13 @@ def _build_checkpointer(redis_url: str) -> BaseCheckpointSaver:
 class ChatAgent:
     """Conversational Python-tutor agent with per-thread memory persisted via LangGraph."""
 
-    def __init__(self, api_key: str, model: str, redis_url: str) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        redis_url: str,
+        tools: list[Any] | None = None,
+    ) -> None:
         # ChatOpenAI validates credential *presence* at construction time, so an
         # empty key would crash app startup entirely. A placeholder lets the app
         # (and every unrelated route) start normally; only an actual chat request
@@ -45,8 +65,15 @@ class ChatAgent:
 
         self._agent = create_agent(
             llm,
-            tools=[],
+            tools=tools or [],
             system_prompt=SYSTEM_PROMPT,
+            middleware=[
+                SummarizationMiddleware(
+                    model=llm,
+                    trigger=("messages", SUMMARIZATION_TRIGGER_MESSAGES),
+                    keep=("messages", SUMMARIZATION_KEEP_MESSAGES),
+                ),
+            ],
             checkpointer=_build_checkpointer(redis_url),
         )
 
