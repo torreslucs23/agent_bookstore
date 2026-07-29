@@ -1,158 +1,173 @@
 # Virtual Library API
 
-A FastAPI service for registering and searching books in a virtual library,
-plus a LangChain/LangGraph chatbot that answers Python programming questions
-and can search a semantic index of Python articles and the book catalog
-(RAG) to ground its answers. Built with FastAPI, SQLModel/SQLite,
-LangChain/LangGraph and FAISS, following a router → service →
-repository/agent layering.
+A FastAPI service that combines three parts into one application:
 
-This covers all three parts of a technical assessment: a REST API (books),
-a conversational agent (chatbot), and semantic search over a document
-corpus (RAG), combined into a single application.
+1. **Books CRUD** — a REST API backed by SQLite to register and manage books.
+2. **Chat agent** — a LangChain/LangGraph agent that answers general Python
+   questions and questions about the library catalog, with per-user
+   conversation memory persisted in Redis (4h idle session expiry).
+3. **Book content RAG** — PDFs can be uploaded for any book; their text is
+   chunked, embedded and indexed in a FAISS vector store, keyed to the book's
+   id, so both a direct search endpoint and the chat agent can retrieve from
+   it.
 
-## Features
+Layering: `router → service → repository` for the CRUD part, `router →
+service → agent/vector store` for the AI parts.
 
-### Books
+## Project structure
 
-- Register books (title, author, publication date, summary)
-- List books with pagination
-- Search books by title or author
-- Get, update and delete a book by id
-
-### Chatbot
-
-- Ask Python programming questions and get answers from an OpenAI model
-- Conversation memory per `thread_id`, persisted in Redis via a LangGraph
-  checkpointer (falls back to in-memory if Redis is unreachable)
-- Fetch the full message history of a thread
-- Can search the semantic index (see below) as a tool, to answer questions
-  about a specific book or about topics covered by the indexed articles
-
-### Semantic search (RAG)
-
-- A small corpus of Python articles (`app/ai/documents/articles/`) plus the
-  current book catalog (title, author, summary) are embedded and indexed in
-  a FAISS vector store
-- Embeddings are generated locally (CPU, no external API call) with
-  `fastembed`, using a small multilingual model — no OpenAI key needed for
-  search itself, only for the chatbot's final answer
-- The index is built lazily, on the first search, and cached in memory for
-  the life of the process
-- Documents are chunked with `RecursiveCharacterTextSplitter` (800 chars,
-  120 overlap) before embedding, so long content stays precise instead of
-  being averaged into one blurry vector; each chunk keeps `parent_id` +
-  `chunk_index`/`chunk_count` metadata to trace it back to its source
-- `POST /books/{book_id}/content` uploads a PDF with a book's full content —
-  its text is extracted (`pypdf`), chunked and added to the *same* index (no
-  rebuild), with every chunk tagged `book_id` so search results can be
-  linked back to that book
-- `GET /documents/search` exposes search directly (results include
-  `book_id`/`chunk_index` when applicable); the chat agent uses the same
-  index as a tool, now retrieving up to 6 chunks instead of 4
-- **Multi-query search**: each search also runs against an English
-  translation of the query (via the OpenAI model, when a key is configured),
-  merging both result sets and keeping each chunk's best score. This helps
-  a lot when the indexed content is in a different language than the
-  question — e.g. an English book searched with a Portuguese question — since
-  the local multilingual embedding model's cross-lingual alignment alone
-  isn't always strong enough. Falls back to single-language search if no
-  `OPENAI_API_KEY` is set. The extra call is a single short translation
-  (a few dozen tokens), so the added cost per search is negligible
-- `GET /documents` lists every chunk currently indexed (optionally filtered
-  by `book_id`) — useful to inspect what's actually in the index, since
-  FAISS itself has no browser/admin UI
-- `DELETE /books/{book_id}/content` removes every indexed chunk for that
-  book (both its summary and any uploaded PDFs) from the vector store; the
-  book record itself is untouched
-
-Interactive API docs at `/docs` (Swagger) and `/redoc`.
-
-## Requirements
-
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) (or `pip`, using `requirements.txt`)
-- Redis (only needed for persistent chat memory; optional for local dev)
-- An OpenAI API key (only needed to get real answers from `/chat`; semantic
-  search works without it)
-
-## Running locally
-
-1. Copy the environment file and set `OPENAI_API_KEY`:
-
-```bash
-cp .env.example .env
+```
+app/
+  ai/                     # chat agent, RAG tool, PDF loader, FAISS index
+    chat_agent.py         # LangGraph agent: system prompt, summarization, Redis checkpointer
+    vector_store.py        # chunking, embeddings, FAISS index (starts empty; user uploads populate it)
+    pdf_loader.py           # PDF -> raw text extraction
+    query_translation.py    # optional EN translation for cross-language retrieval
+    tools.py                # search_knowledge_base tool exposed to the agent
+  core/                   # settings, DB engine/session
+  models/                 # SQLModel entities (Book)
+  repositories/           # data access layer (Book)
+  schemas/                # request/response DTOs
+  services/               # business logic (Book, Chat, Document)
+  routers/                # FastAPI route definitions
+tests/                    # pytest suite (Books CRUD, fully offline)
 ```
 
-2. Sync dependencies:
+## Part 1 — Books CRUD (SQLite)
 
-```bash
-uv sync
+Entity `Book` (`app/models/book.py`): `title`, `author`, `publication_date`,
+`summary`, plus an auto-generated `id`. Stored in SQLite via SQLModel
+(`app/core/database.py`); the engine and tables are created automatically on
+startup — no migrations required.
+
+Endpoints (prefix `/books`):
+
+| Method | Path                     | Description                          |
+|--------|--------------------------|---------------------------------------|
+| GET    | `/books`                 | Paginated list (`skip`, `limit`)      |
+| GET    | `/books/search/title`    | Paginated search by title (`ilike`)   |
+| GET    | `/books/search/author`   | Paginated search by author (`ilike`)  |
+| GET    | `/books/{book_id}`       | Get one book                          |
+| POST   | `/books`                 | Create a book                         |
+| PATCH  | `/books/{book_id}`       | Partial update                        |
+| DELETE | `/books/{book_id}`       | Delete a book                         |
+
+Pagination always returns `{ items, total, skip, limit }` (`Page[T]`,
+`app/schemas/pagination.py`), so the client knows the total count regardless
+of the page size requested.
+
+## Part 2 — Chat agent (Python tutor + Redis sessions)
+
+### Agent flow
+
+```mermaid
+flowchart TD
+    User -->|"POST /chat {thread_id, message}"| ChatService
+    ChatService --> ChatAgent["ChatAgent (LangGraph)"]
+
+    ChatAgent <-->|"load/save state, TTL 4h"| Redis[(Redis checkpointer)]
+    ChatAgent -->|"thread hits 15 msgs"| Summarizer[SummarizationMiddleware]
+    Summarizer -->|"collapses old messages"| Redis
+
+    ChatAgent -->|"question about uploaded book content?"| Tool[search_knowledge_base tool]
+    Tool --> DocumentService
+    DocumentService --> FAISS[(FAISS index)]
+    FAISS -->|"top-k chunks"| DocumentService --> Tool --> ChatAgent
+
+    ChatAgent -->|"final answer"| ChatService --> User
 ```
 
-3. Run the application:
+`app/ai/chat_agent.py` builds a LangGraph `create_agent` (via
+`langchain.agents`) with:
 
-```bash
-uv run uvicorn app.main:app --reload
+- **System prompt**: instructs the model to act as the library's assistant,
+  specialized in Python, answering in Portuguese, and to use the
+  `search_knowledge_base` tool only when a question could be answered by
+  indexed content (a book whose content was uploaded) — not for generic
+  Python questions.
+- **Per-thread memory**: every conversation is identified by a `thread_id`.
+  State (message history) is persisted through a LangGraph checkpointer, so
+  the same `thread_id` continues the same conversation across requests/process
+  restarts.
+
+### Session storage & 4h idle expiry (Redis)
+
+The checkpointer is `RedisSaver` (`langgraph-checkpoint-redis`), configured
+with:
+
+```python
+RedisSaver(
+    redis_url=redis_url,
+    ttl={"default_ttl": SESSION_TTL_MINUTES, "refresh_on_read": True},  # 240 min = 4h
+)
 ```
 
-The API will be available at `http://localhost:8000`, with docs at
-`http://localhost:8000/docs`. On startup, the SQLite database and the
-`books` table are created automatically — no migrations needed. The first
-call to `/documents/search` or `/chat` downloads the local embedding model
-(a few hundred MB, cached afterwards), so it's noticeably slower than
-subsequent calls.
+- Every checkpoint/write key Redis stores for a thread gets a **native Redis
+  TTL of 4 hours**. There's no cron job or background sweep — expired keys are
+  simply removed by Redis itself.
+- `refresh_on_read=True` means the TTL is reset both when the user **sends a
+  new message** (a write happens) and when the history is merely **read**
+  (`GET /chat/{thread_id}`). In practice this is a sliding window: as long as
+  there's *any* activity on the thread — sending a message or just looking at
+  it — the session survives; only 4 hours of complete silence lets it expire.
+- Once a thread's keys expire, its history is gone. The *same* `thread_id`
+  can still be reused afterward — the agent will simply treat it as a brand
+  new, empty conversation rather than erroring out.
+- If Redis is unreachable at startup, the app falls back to an in-memory
+  checkpointer (`InMemorySaver`) so local dev without Docker still works —
+  memory is then lost on process restart and has no TTL behavior.
 
-## Running with Docker
+### Context summarization strategy
 
-Runs the API together with Redis (used for chat memory):
+Long conversations are handled with `SummarizationMiddleware`:
 
-```bash
-docker compose up --build
+```python
+SUMMARIZATION_TRIGGER_MESSAGES = 15   # trigger once the thread hits 15 messages
+SUMMARIZATION_KEEP_MESSAGES = 1       # keep only the most recent message verbatim
 ```
 
-## Running tests
+Once a thread accumulates 15 messages, the middleware asks the same LLM to
+collapse everything except the last message into a single summary message,
+which replaces the older ones in the state sent to the model going forward.
+This keeps the prompt size bounded for long-running conversations instead of
+growing unbounded (and re-billing the full history on every turn), while
+still preserving the gist of everything discussed earlier in the thread.
+
+Endpoints (prefix `/chat`):
+
+| Method | Path              | Description                                             |
+|--------|-------------------|----------------------------------------------------------|
+| POST   | `/chat`           | Send a message. Omit `thread_id` to start a new session.  |
+| GET    | `/chat/{thread_id}` | Fetch the full message history of a thread (refreshes its TTL). |
 
 ```bash
-uv run pytest
-```
-
-The book test suite runs fully offline (SQLite in-memory) and never
-triggers the embedding model, so it stays fast. Chat and semantic search
-endpoints are not covered by this automated suite — chat needs a real
-OpenAI key, and the embedding model is heavy to pull into CI — but both
-were verified manually end-to-end (real FAISS search, and a fake LLM
-standing in for OpenAI to test the tool-calling flow).
-
-## Example: chatbot usage
-
-```bash
-# Start a new conversation
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"message": "Como criar uma lista em Python?"}'
-# -> {"thread_id": "…", "answer": "..."}
+# -> {"thread_id": "...", "answer": "..."}
 
-# Continue the same conversation
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"message": "E uma tupla?", "thread_id": "<thread_id from above>"}'
 
-# Fetch the full history of a thread
 curl http://localhost:8000/chat/<thread_id>
 ```
 
-## Example: semantic search
+## Part 3 — Book content RAG (PDF upload → chunks → FAISS)
 
-```bash
-curl "http://localhost:8000/documents/search?query=como%20usar%20decorators&k=2"
-```
+### How a book gets searchable content
 
-Returns the most relevant indexed chunks (articles/books) with a similarity
-score (FAISS L2 distance — lower means more similar), plus `book_id` and
-`chunk_index`/`chunk_count` when the result comes from a book.
-
-## Example: uploading content for a book
+1. **The book must already exist as an entity** (Part 1) — `POST /books`
+   creates the row in SQLite and returns its `id`.
+2. **Upload the PDF for that book**: `POST /books/{book_id}/content` with a
+   `multipart/form-data` file. The route:
+   - rejects anything that isn't a PDF,
+   - extracts text page by page with `pypdf` (`app/ai/pdf_loader.py`), then
+     concatenates all pages into one string,
+   - splits that string into overlapping chunks and adds them to the FAISS
+     index, **tagging every chunk's metadata with `book_id`** so results can
+     always be traced back to the originating book,
+   - returns `{ "book_id": ..., "chunks_indexed": <n> }`.
 
 ```bash
 curl -X POST http://localhost:8000/books/1/content \
@@ -160,46 +175,135 @@ curl -X POST http://localhost:8000/books/1/content \
 # -> {"book_id": 1, "chunks_indexed": 9}
 ```
 
-Only PDF is accepted. Text is extracted page by page, then chunked and
-merged into the existing FAISS index immediately — no restart needed for it
-to show up in `/documents/search` or in the chatbot's answers. Scanned PDFs
-without a text layer (image-only pages) return no extractable text and a
-400 error, since there's no OCR step.
+Scanned PDFs with no text layer (image-only pages) return no extractable
+text and a `400` — there is no OCR step.
 
-## Example: inspecting and clearing a book's indexed content
+### Embedding strategy
+
+- The index **starts completely empty**. Nothing is auto-loaded at startup —
+  no sample corpus, no automatic indexing of the SQLite book catalog. The
+  only way a document ends up in FAISS is through the upload endpoint
+  (`POST /books/{book_id}/content`), which calls `add_book_content`
+  explicitly. This keeps the vector store an accurate reflection of exactly
+  what the user chose to upload — nothing shows up in `/documents/search` or
+  in the chat agent's answers that wasn't put there on purpose.
+- Embeddings are generated **locally, on CPU**, using `fastembed` with
+  `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
+  (`app/ai/vector_store.py`). No external API call and no OpenAI key is
+  needed for embedding/search itself — only the chat agent's final answer
+  needs `OPENAI_API_KEY`.
+- A multilingual model was chosen on purpose: questions are typically in
+  Portuguese, while uploaded book content may be in English (or a mix) — a
+  multilingual embedding space keeps both close enough in the vector space
+  for cross-language matches.
+- The underlying FAISS store object itself is only created **lazily**, on
+  the first upload — importing/booting the app (and running the CRUD test
+  suite) never pays the embedding-model loading cost unless a book's content
+  is actually uploaded.
+- New content is **appended** to the same FAISS index (`add_documents`)
+  instead of rebuilding it from scratch on every upload, so uploads stay
+  cheap regardless of how much is already indexed.
+
+### Chunking strategy
+
+- `RecursiveCharacterTextSplitter` (`langchain_text_splitters`), `chunk_size
+  = 800` chars, `chunk_overlap = 120` chars.
+- Splitting by chunks (instead of embedding a whole book/article as one
+  vector) keeps each embedding focused on a narrow, coherent piece of text —
+  a giant document averaged into a single vector loses the fine-grained
+  detail a query is usually looking for.
+- The overlap avoids losing a sentence's meaning by cutting it exactly at a
+  chunk boundary.
+- Every chunk's metadata carries `parent_id` (e.g. `book:3`), `chunk_index`
+  and `chunk_count`, so chunks from the same source can be identified,
+  ordered, or filtered by book even though they're stored as separate FAISS
+  entries, plus `book_id` to trace a chunk back to the book it was uploaded
+  for.
+
+### Retriever strategy
+
+- `DocumentService.search` (`app/services/document_service.py`) runs a
+  **similarity search with score** (`FAISS.similarity_search_with_score`,
+  L2 distance — lower is more similar) against the query as-is.
+- **Multi-query / cross-language retrieval**: the same query is also
+  translated to English via the OpenAI model (`QueryTranslator`, a very
+  small, single call) and searched again. Results from both searches are
+  merged, de-duplicated by chunk id, keeping each chunk's best (lowest)
+  score. This matters because the local multilingual embedding model's
+  cross-lingual alignment isn't always strong enough on its own — e.g. an
+  English-only book being asked about in Portuguese. If no `OPENAI_API_KEY`
+  is configured, this step is skipped and search silently falls back to the
+  single-language query — nothing breaks.
+- The chat agent uses the **exact same retriever** as a tool
+  (`search_knowledge_base`, `app/ai/tools.py`), requesting the top 6 chunks,
+  formatted as `[source] title\ncontent` blocks for the LLM to read. The
+  system prompt tells the agent to use this tool only for questions about
+  a book whose content was uploaded, not for generic Python knowledge it
+  already has — this avoids retrieving irrelevant chunks (and burning
+  tokens) for questions the model can already answer directly.
+
+Endpoints (prefix `/documents`):
+
+| Method | Path                | Description                                                        |
+|--------|---------------------|----------------------------------------------------------------------|
+| GET    | `/documents/search` | Raw semantic search (`query`, `k`), same retriever the agent uses    |
+| GET    | `/documents`        | List every indexed chunk, optionally filtered by `book_id`           |
+| DELETE | `/documents`        | Wipe the whole index; it stays empty until new content is uploaded   |
+
+Endpoints back on `/books` that manage a book's indexed content:
+
+| Method | Path                        | Description                                             |
+|--------|-----------------------------|------------------------------------------------------------|
+| POST   | `/books/{book_id}/content`  | Upload a PDF, chunk + embed + index it under `book_id`      |
+| DELETE | `/books/{book_id}/content`  | Remove every indexed chunk for that book (book row is kept) |
 
 ```bash
-# See everything currently indexed for a given book
+curl "http://localhost:8000/documents/search?query=como%20usar%20decorators&k=2"
 curl "http://localhost:8000/documents?book_id=1"
-
-# See the whole index (articles + every book)
-curl "http://localhost:8000/documents"
-
-# Remove all indexed chunks for a book (e.g. before re-uploading a new PDF)
 curl -X DELETE http://localhost:8000/books/1/content
-# -> {"book_id": 1, "chunks_deleted": 3}
-
-# Wipe the ENTIRE index (sample articles included) to start from a blank
-# slate and only index your own uploaded PDFs from then on
-curl -X DELETE http://localhost:8000/documents
-# -> {"chunks_deleted": 12}
 ```
 
-The sample articles are only loaded the first time the index is built; once
-cleared, nothing reloads them automatically — restart the app if you want
-them back.
+## Requirements
 
-## Project structure
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/) (or `pip` with `requirements.txt`)
+- Redis (only for persistent chat memory across restarts; optional for
+  local dev — the app falls back to in-memory otherwise)
+- An OpenAI API key (only needed for the chat agent's final answer and for
+  the cross-language query translation; semantic search itself works
+  without it)
 
+## Running locally
+
+```bash
+cp .env.example .env       # set OPENAI_API_KEY
+uv sync
+uv run uvicorn app.main:app --reload
 ```
-app/
-  ai/          # LangChain/LangGraph chat agent, RAG tool and FAISS index
-    documents/articles/  # sample article corpus for semantic search
-  core/        # settings and database session
-  models/      # SQLModel entities (books)
-  repositories/ # data access layer
-  schemas/     # request/response DTOs (pagination, chat, document search)
-  services/    # business logic
-  routers/     # FastAPI route definitions
-tests/         # pytest test suite
+
+API at `http://localhost:8000`, docs at `http://localhost:8000/docs`
+(Swagger) and `/redoc`. SQLite tables are created automatically on startup.
+The first call to `/documents/search`, `/books/{id}/content` or `/chat`
+downloads the local embedding model (a few hundred MB, cached afterward),
+so it's slower than subsequent calls.
+
+## Running with Docker (API + Redis)
+
+```bash
+docker compose up --build
 ```
+
+Starts the API together with a Redis container used for chat session
+storage (`REDIS_URL=redis://redis:6379` is wired automatically).
+
+## Running tests
+
+```bash
+uv run pytest
+```
+
+The suite covers the Books CRUD (Part 1) fully offline against an in-memory
+SQLite database, and never triggers the embedding model, so it stays fast.
+Chat and semantic search (Parts 2–3) aren't in this automated suite — chat
+needs a real OpenAI key and the embedding model is heavy to pull into CI —
+but both were verified manually end-to-end.

@@ -2,20 +2,14 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
-from pathlib import Path
 
 from langchain_community.embeddings import FastEmbedEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from sqlmodel import Session, select
-
-from app.models.book import Book
 
 logger = logging.getLogger(__name__)
 
-ARTICLES_DIR = Path(__file__).parent / "documents" / "articles"
 EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 CHUNK_SIZE = 800
@@ -45,61 +39,22 @@ def _chunk_document(text: str, parent_id: str, metadata: dict) -> list[Document]
     ]
 
 
-def _load_article_documents() -> list[Document]:
-    documents = []
-    for path in sorted(ARTICLES_DIR.glob("*.md")):
-        text = path.read_text(encoding="utf-8")
-        title = text.splitlines()[0].lstrip("# ").strip()
-        slug = path.stem
-        documents.extend(
-            _chunk_document(
-                text,
-                parent_id=f"article:{slug}",
-                metadata={"source": "article", "title": title, "slug": slug},
-            )
-        )
-    return documents
-
-
-def _book_document_text(title: str, author: str, publication_date, summary: str) -> str:
-    return (
-        f"Livro: {title}\n"
-        f"Autor: {author}\n"
-        f"Publicado em: {publication_date}\n"
-        f"Resumo: {summary}"
-    )
-
-
-def _load_book_documents(session: Session) -> list[Document]:
-    books = session.exec(select(Book)).all()
-    documents = []
-    for book in books:
-        text = _book_document_text(book.title, book.author, book.publication_date, book.summary)
-        documents.extend(
-            _chunk_document(
-                text,
-                parent_id=f"book:{book.id}",
-                metadata={"source": "book", "book_id": book.id, "title": book.title, "author": book.author},
-            )
-        )
-    return documents
-
-
 class VectorStoreIndex:
-    """FAISS index over the article corpus and the book catalog.
+    """FAISS index over user-uploaded book content.
 
-    Built lazily on first search rather than at startup, so importing/booting
-    the app (and running unrelated tests) never pays the embedding-model
-    loading cost unless semantic search is actually used. New book content can
-    be added later via `add_book_content`, which appends to the same index
-    instead of rebuilding it from scratch.
+    Starts completely empty — nothing is auto-loaded from disk or from the
+    SQLite book catalog. The only way documents get in is through
+    `add_book_content`, called from `POST /books/{book_id}/content` once the
+    user uploads a PDF for a book. The underlying FAISS store itself is only
+    created lazily, on that first call (or the first `delete`/`list_all`/
+    `search` if the index happens to already hold something), so importing or
+    booting the app — and running the CRUD test suite — never pays the
+    embedding-model loading cost unless semantic search is actually used.
     """
 
-    def __init__(self, session_factory: Callable[[], Session]) -> None:
-        self._session_factory = session_factory
+    def __init__(self) -> None:
         self._store: FAISS | None = None
         self._embeddings: FastEmbedEmbeddings | None = None
-        self._built = False
         self._lock = threading.Lock()
 
     def _get_embeddings(self) -> FastEmbedEmbeddings:
@@ -108,19 +63,10 @@ class VectorStoreIndex:
         return self._embeddings
 
     def _ensure_built(self) -> FAISS | None:
-        with self._lock:
-            if self._built:
-                return self._store
-            with self._session_factory() as session:
-                documents = _load_article_documents() + _load_book_documents(session)
-            if documents:
-                try:
-                    self._store = FAISS.from_documents(documents, self._get_embeddings())
-                except Exception:
-                    logger.warning("Could not build the semantic search index.", exc_info=True)
-                    self._store = None
-            self._built = True
-            return self._store
+        # No default corpus to load — the index only ever contains what was
+        # explicitly indexed via `add_book_content`. This just returns
+        # whatever is already there (or None, before the first upload).
+        return self._store
 
     def search(self, query: str, k: int = 4) -> list[tuple[Document, float]]:
         store = self._ensure_built()
@@ -182,14 +128,12 @@ class VectorStoreIndex:
         return len(ids_to_delete)
 
     def clear(self) -> int:
-        """Wipe the entire index (articles included). Returns how many chunks were removed.
+        """Wipe the entire index. Returns how many chunks were removed.
 
-        Unlike a fresh `VectorStoreIndex`, this does *not* reload the article
-        corpus afterward — the index stays empty until something is added via
-        `add_book_content`. Restarting the process brings the articles back.
+        The index stays empty afterward — there was never a default corpus to
+        reload, so this simply drops everything that had been uploaded so far.
         """
         with self._lock:
             count = self._store.index.ntotal if self._store is not None else 0
             self._store = None
-            self._built = True  # skip the lazy rebuild that would reload the articles
             return count

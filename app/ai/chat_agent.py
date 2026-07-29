@@ -20,6 +20,12 @@ SUMMARIZATION_TRIGGER_MESSAGES = 15
 # at least 1; there is no true "keep nothing" option).
 SUMMARIZATION_KEEP_MESSAGES = 1
 
+# A conversation thread that gets no new message (and isn't even read) for
+# this long is considered abandoned. Redis drops the keys natively (native
+# TTL, no cron/cleanup job needed); the *next* message with that thread_id
+# just starts a brand-new, empty history instead of erroring out.
+SESSION_TTL_MINUTES = 4 * 60
+
 SYSTEM_PROMPT = (
     "You are the assistant for a virtual library. You are specialized in Python "
     "programming and can also answer questions about the books in the library "
@@ -34,9 +40,21 @@ SYSTEM_PROMPT = (
 
 
 def _build_checkpointer(redis_url: str) -> BaseCheckpointSaver:
-    """Persist conversation threads in Redis; fall back to in-memory if it's unreachable."""
+    """Persist conversation threads in Redis; fall back to in-memory if it's unreachable.
+
+    Every checkpoint/write key for a thread gets a native Redis TTL of
+    ``SESSION_TTL_MINUTES``. ``refresh_on_read=True`` means the TTL is reset
+    both when the user sends a new message (a write) and when the history is
+    merely read (e.g. `GET /chat/{thread_id}`) — so the clock only runs out
+    after 4h with *no* activity at all on the thread. Once it expires, Redis
+    deletes the keys itself; there's nothing left to clean up, and the next
+    message with that `thread_id` is treated as the start of a new session.
+    """
     try:
-        saver = RedisSaver(redis_url=redis_url)
+        saver = RedisSaver(
+            redis_url=redis_url,
+            ttl={"default_ttl": SESSION_TTL_MINUTES, "refresh_on_read": True},
+        )
         saver.setup()
         return saver
     except Exception:
