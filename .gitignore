@@ -132,3 +132,4 @@ Desktop.ini
 /uploads/report_*.pdf
 
 /.claude
+db.sqlite3
