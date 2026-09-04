@@ -1,0 +1,36 @@
+# Local git hooks. Install once:
+#   uv run pre-commit install --hook-type pre-commit --hook-type pre-push
+#
+# pre-commit stage: fast checks on staged files.
+# pre-push stage:   the offline test suite, as a last local gate.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.9
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: check-ai-docs
+        name: AI-docs consistency
+        entry: python3 scripts/check_ai_docs.py
+        language: system
+        pass_filenames: false
+        files: ^(docs/ai/|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.clinerules|\.windsurfrules|\.github/copilot-instructions\.md)
+
+      - id: pytest
+        name: pytest (offline suite)
+        entry: uv run pytest
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
